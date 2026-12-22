@@ -1,0 +1,25 @@
+[package]
+name = "simd-0772-verifier"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone spec-faithful Rust reference verifier and conformance test suite for Solana SIMD-0772 (Post-Quantum Consensus Safety for Alpenglow)"
+license = "MIT"
+repository = "https://github.com/0xNyk/simd-0772-verifier"
+
+[dependencies]
+fips204 = "0.4.6"
+
+[dev-dependencies]
+base64 = "0.22"
+bs58 = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bench]]
+name = "pqf_bench"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

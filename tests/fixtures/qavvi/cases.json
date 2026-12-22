@@ -1,0 +1,77 @@
+[
+  {
+    "name": "rotation-at-threshold",
+    "records": {
+      "11": [["B","B0",60],["A","A",40]],
+      "12": [["B","B1",60],["C","C",40]]
+    },
+    "steps": [
+      {"vote":11,"current":[60,100],"next":[60,100],"direct":true,"lastSlot":"1199","gap":null}
+    ]
+  },
+  {
+    "name": "first-tally-short",
+    "records": {
+      "11": [["B","B0",59],["A","A",41]],
+      "12": [["B","B1",60],["C","C",40]]
+    },
+    "steps": [
+      {"vote":11,"current":[59,100],"next":[60,100],"direct":false,"lastSlot":null,"gap":null}
+    ]
+  },
+  {
+    "name": "second-tally-short-and-repeated-vote",
+    "records": {
+      "11": [["B","B0",60],["A","A",40]],
+      "12": [["B","B1",59],["C","C",41]]
+    },
+    "steps": [
+      {"vote":11,"current":[60,100],"next":[59,100],"direct":false,"lastSlot":null,"gap":null},
+      {"vote":11,"current":[60,100],"next":[59,100],"direct":false,"lastSlot":null,"gap":null}
+    ]
+  },
+  {
+    "name": "larger-next-denominator",
+    "records": {
+      "11": [["B","B0",60],["A","A",40]],
+      "12": [["B","B1",60],["C","C",41]]
+    },
+    "steps": [
+      {"vote":11,"current":[60,100],"next":[60,101],"direct":false,"lastSlot":null,"gap":null}
+    ]
+  },
+  {
+    "name": "signature-only-valid-with-next-key",
+    "records": {
+      "11": [["B","B1",60],["A","A",40]],
+      "12": [["B","B0",60],["C","C",40]]
+    },
+    "steps": [
+      {"vote":11,"current":[0,100],"next":[0,100],"direct":false,"lastSlot":null,"gap":null}
+    ]
+  },
+  {
+    "name": "voter-leaves",
+    "records": {
+      "11": [["B","B0",60],["A","A",40]],
+      "12": [["C","C",100]]
+    },
+    "steps": [
+      {"vote":11,"current":[0,100],"next":[0,100],"direct":false,"lastSlot":null,"gap":null}
+    ]
+  },
+  {
+    "name": "late-proof-across-rotation",
+    "records": {
+      "10": [["B","B0",60],["A","A",40]],
+      "11": [["B","B0",65],["A","A",35]],
+      "12": [["B","B1",63],["C","C",37]],
+      "13": [["B","B1",62],["C","C",38]]
+    },
+    "steps": [
+      {"vote":10,"current":[60,100],"next":[65,100],"direct":true,"lastSlot":"1050","gap":null},
+      {"vote":12,"current":[63,100],"next":[62,100],"direct":true,"lastSlot":"1050","gap":"11"},
+      {"vote":11,"current":[65,100],"next":[63,100],"direct":true,"lastSlot":"1204","gap":null}
+    ]
+  }
+]
