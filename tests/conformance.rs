@@ -1,18 +1,22 @@
 use simd_0772_verifier::crypto::{
-    MlDsa44Keypair, SigningMode, ALPENGLOW_PQF_CONTEXT, ML_DSA_44_PK_LEN, ML_DSA_44_SIG_LEN,
+    MlDsa44Keypair, ALPENGLOW_PQF_CONTEXT, ALPENGLOW_PQ_POP_CONTEXT, ML_DSA_44_PK_LEN,
+    ML_DSA_44_SIG_LEN,
 };
 use simd_0772_verifier::error::{ReassemblyError, RegistrationError, VerifyError, WireError};
-use simd_0772_verifier::reassembly::VoteReassembler;
+use simd_0772_verifier::reassembly::{PeerMap, VoteReassembler};
 use simd_0772_verifier::registration::{
-    key_effective_epoch, RegisterMlDsa44PubkeyIx, RegistrationPdaData,
-    REGISTER_INSTRUCTION_DISCRIMINANT, REGISTRATION_PDA_DISCRIMINANT, REGISTRATION_PDA_LEN,
+    decode_unregister, encode_pop_message, key_effective_epoch, RegisterMlDsa44PubkeyIx,
+    RegistrationPdaData, REGISTER_INSTRUCTION_DISCRIMINANT, REGISTRATION_PDA_DISCRIMINANT,
+    REGISTRATION_PDA_LEN,
 };
 use simd_0772_verifier::verifier::{
-    verify_direct_proof, AdmittedValidator, CrossEpochFinalityTracker, EpochRecord,
+    exclude_shared_keys, verify_direct_proof, AdmittedValidator, CrossEpochFinalityTracker,
+    EpochRecord,
 };
 use simd_0772_verifier::wire::{
-    encode_signing_message, BlockId, PqfVote, PqfVoteChunk, VoteAccount, CHUNK_0_DATAGRAM_LEN,
-    CHUNK_1_DATAGRAM_LEN, CHUNK_2_DATAGRAM_LEN, CONSENSUS_ENVELOPE_VERSION, VOTE_CHUNK_HEADER_LEN,
+    encode_signing_message, BlockId, Identity, PqfVote, PqfVoteChunk, VoteAccount,
+    CHUNK_0_DATAGRAM_LEN, CHUNK_1_DATAGRAM_LEN, CHUNK_2_DATAGRAM_LEN, CONSENSUS_ENVELOPE_VERSION,
+    VOTE_CHUNK_HEADER_LEN,
 };
 
 const TEST_SHRED_VERSION: u16 = 50_093;
@@ -22,6 +26,17 @@ fn vote_account(id: u8) -> VoteAccount {
     addr[0] = id;
     addr[31] = id.wrapping_mul(17);
     addr
+}
+
+/// The QUIC identity of a voter in these tests. It differs from the vote account on purpose.
+fn identity(account: &VoteAccount) -> Identity {
+    account.map(|b| !b)
+}
+
+fn peers(slots: std::ops::Range<u64>, accounts: &[VoteAccount]) -> PeerMap {
+    let mut map = PeerMap::default();
+    map.insert_epoch(slots, accounts.iter().map(|a| (identity(a), *a)));
+    map
 }
 
 fn block_id(tag: u8, slot: u64) -> BlockId {
@@ -45,10 +60,9 @@ fn sign_and_roundtrip_datagrams(
     account: VoteAccount,
     slot: u64,
     bid: BlockId,
-    mode: SigningMode,
     sign_tag: u8,
 ) -> PqfVote {
-    let sig = kp.sign_pqf_vote(slot, &bid, &account, mode, seed(sign_tag));
+    let sig = kp.sign_pqf_vote(slot, &bid, seed(sign_tag));
     let vote = PqfVote {
         slot,
         block_id: bid,
@@ -60,16 +74,33 @@ fn sign_and_roundtrip_datagrams(
     assert_eq!(datagrams[1].len(), CHUNK_1_DATAGRAM_LEN);
     assert_eq!(datagrams[2].len(), CHUNK_2_DATAGRAM_LEN);
 
+    let peers = peers(slot..slot + 1, &[account]);
+    let peer = identity(&account);
     let mut reassembler = VoteReassembler::new(TEST_SHRED_VERSION, 16);
-    assert_eq!(reassembler.ingest_datagram(&datagrams[0]).unwrap(), None);
-    assert_eq!(reassembler.ingest_datagram(&datagrams[1]).unwrap(), None);
+    assert_eq!(
+        reassembler
+            .ingest_datagram(&peers, &peer, &datagrams[0])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reassembler
+            .ingest_datagram(&peers, &peer, &datagrams[1])
+            .unwrap(),
+        None
+    );
     let rebuilt = reassembler
-        .ingest_datagram(&datagrams[2])
+        .ingest_datagram(&peers, &peer, &datagrams[2])
         .unwrap()
         .expect("chunk 2 must complete reassembly");
     assert_eq!(reassembler.in_flight_len(), 0);
     assert_eq!(rebuilt, vote);
     rebuilt
+}
+
+/// The tests use 100 slots per epoch.
+fn epoch_slots(epoch: u64) -> std::ops::Range<u64> {
+    epoch * 100..(epoch + 1) * 100
 }
 
 /// 1. Happy path: 3-chunk QUIC reassembly + ML-DSA-44 verification + 60% cross-epoch proof.
@@ -85,6 +116,7 @@ fn happy_path_three_chunk_reassembly_and_direct_proof() {
 
     let epoch_10 = EpochRecord::new(
         10,
+        epoch_slots(10),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -105,6 +137,7 @@ fn happy_path_three_chunk_reassembly_and_direct_proof() {
     );
     let epoch_11 = EpochRecord::new(
         11,
+        epoch_slots(11),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -126,18 +159,11 @@ fn happy_path_three_chunk_reassembly_and_direct_proof() {
 
     let slot = 1050;
     let bid = block_id(10, slot);
-    let v_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, SigningMode::Spec2d40958, 11);
-    let v_b = sign_and_roundtrip_datagrams(&kp_b, vb, slot, bid, SigningMode::Spec2d40958, 12);
+    let v_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, 11);
+    let v_b = sign_and_roundtrip_datagrams(&kp_b, vb, slot, bid, 12);
 
-    let proof = verify_direct_proof(
-        &epoch_10,
-        &epoch_11,
-        slot,
-        bid,
-        &[v_a, v_b],
-        SigningMode::Spec2d40958,
-    )
-    .expect("65/100 in epoch 10 and 65/100 in epoch 11 must pass");
+    let proof = verify_direct_proof(&epoch_10, &epoch_11, slot, bid, &[v_a, v_b])
+        .expect("65/100 in epoch 10 and 65/100 in epoch 11 must pass");
 
     assert_eq!(proof.valid_signer_count, 2);
     assert_eq!(proof.current_epoch_stake, 65);
@@ -168,6 +194,7 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
     let make_epoch = |epoch: u64, b_pk: &MlDsa44Keypair| {
         EpochRecord::new(
             epoch,
+            epoch_slots(epoch),
             [
                 AdmittedValidator {
                     vote_account: va,
@@ -188,7 +215,7 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
         )
     };
 
-    let mut tracker = CrossEpochFinalityTracker::new(10, SigningMode::Spec2d40958);
+    let mut tracker = CrossEpochFinalityTracker::new(10);
     // Verifier already has epoch records 10..=13 on file (including B's newer key B1 for epochs 12 and 13).
     tracker.insert_epoch_record(make_epoch(10, &kp_b0));
     tracker.insert_epoch_record(make_epoch(11, &kp_b0));
@@ -198,8 +225,8 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
     // Step 1: Epoch 10, slot 1050 (B signs with B0).
     let bid_1050 = block_id(10, 1050);
     let votes_10 = vec![
-        sign_and_roundtrip_datagrams(&kp_a, va, 1050, bid_1050, SigningMode::Spec2d40958, 101),
-        sign_and_roundtrip_datagrams(&kp_b0, vb, 1050, bid_1050, SigningMode::Spec2d40958, 102),
+        sign_and_roundtrip_datagrams(&kp_a, va, 1050, bid_1050, 101),
+        sign_and_roundtrip_datagrams(&kp_b0, vb, 1050, bid_1050, 102),
     ];
     let out_10 = tracker
         .submit_direct_proof(10, 1050, bid_1050, &votes_10)
@@ -211,8 +238,8 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
     // Step 2: Epoch 12, slot 1204 arrives BEFORE epoch 11 (B signs with rotated key B1).
     let bid_1204 = block_id(12, 1204);
     let votes_12 = vec![
-        sign_and_roundtrip_datagrams(&kp_a, va, 1204, bid_1204, SigningMode::Spec2d40958, 121),
-        sign_and_roundtrip_datagrams(&kp_b1, vb, 1204, bid_1204, SigningMode::Spec2d40958, 122),
+        sign_and_roundtrip_datagrams(&kp_a, va, 1204, bid_1204, 121),
+        sign_and_roundtrip_datagrams(&kp_b1, vb, 1204, bid_1204, 122),
     ];
     let out_12 = tracker
         .submit_direct_proof(12, 1204, bid_1204, &votes_12)
@@ -227,8 +254,8 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
     // it MUST fail verification because epoch 11's key record holds B0.
     let bid_1199 = block_id(11, 1199);
     let bad_votes_11 = vec![
-        sign_and_roundtrip_datagrams(&kp_a, va, 1199, bid_1199, SigningMode::Spec2d40958, 111),
-        sign_and_roundtrip_datagrams(&kp_b1, vb, 1199, bid_1199, SigningMode::Spec2d40958, 112),
+        sign_and_roundtrip_datagrams(&kp_a, va, 1199, bid_1199, 111),
+        sign_and_roundtrip_datagrams(&kp_b1, vb, 1199, bid_1199, 112),
     ];
     let err = tracker
         .submit_direct_proof(11, 1199, bid_1199, &bad_votes_11)
@@ -246,8 +273,8 @@ fn qavvi_key_rotation_with_late_arriving_proof() {
     // Step 3: Valid late proof for Epoch 11, slot 1199 (B signs with historical key B0).
     // B's stake is counted in BOTH epoch 11 and epoch 12 even though B rotated to B1 in epoch 12.
     let votes_11 = vec![
-        sign_and_roundtrip_datagrams(&kp_a, va, 1199, bid_1199, SigningMode::Spec2d40958, 113),
-        sign_and_roundtrip_datagrams(&kp_b0, vb, 1199, bid_1199, SigningMode::Spec2d40958, 114),
+        sign_and_roundtrip_datagrams(&kp_a, va, 1199, bid_1199, 113),
+        sign_and_roundtrip_datagrams(&kp_b0, vb, 1199, bid_1199, 114),
     ];
     let out_11 = tracker
         .submit_direct_proof(11, 1199, bid_1199, &votes_11)
@@ -269,10 +296,11 @@ fn multi_epoch_gap_halts_until_every_intervening_epoch_arrives() {
     let va = vote_account(1);
     let vb = vote_account(2);
 
-    let mut tracker = CrossEpochFinalityTracker::new(10, SigningMode::Spec2d40958);
+    let mut tracker = CrossEpochFinalityTracker::new(10);
     for epoch in 10..=14 {
         tracker.insert_epoch_record(EpochRecord::new(
             epoch,
+            epoch_slots(epoch),
             [
                 AdmittedValidator {
                     vote_account: va,
@@ -290,7 +318,7 @@ fn multi_epoch_gap_halts_until_every_intervening_epoch_arrives() {
 
     let make_vote = |slot: u64, tag: u8| {
         let bid = block_id(tag, slot);
-        let v = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, SigningMode::Spec2d40958, tag);
+        let v = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, tag);
         (bid, vec![v])
     };
 
@@ -337,6 +365,7 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
     // Intersection = {A, B} with 60/100 in both epochs -> exact 60% pass.
     let rec_e = EpochRecord::new(
         20,
+        epoch_slots(20),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -357,6 +386,7 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
     );
     let rec_e1_pass = EpochRecord::new(
         21,
+        epoch_slots(21),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -378,6 +408,7 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
     // Drop B's stake in E+1 to 19 (Joining = 41) -> A+B = 59/100 in E+1 -> MUST fail.
     let rec_e1_fail = EpochRecord::new(
         21,
+        epoch_slots(21),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -399,12 +430,10 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
 
     let slot = 2050;
     let bid = block_id(20, slot);
-    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, SigningMode::Spec2d40958, 1);
-    let vote_b = sign_and_roundtrip_datagrams(&kp_b, vb, slot, bid, SigningMode::Spec2d40958, 2);
-    let vote_leave =
-        sign_and_roundtrip_datagrams(&kp_leaving, v_leave, slot, bid, SigningMode::Spec2d40958, 3);
-    let vote_join =
-        sign_and_roundtrip_datagrams(&kp_joining, v_join, slot, bid, SigningMode::Spec2d40958, 4);
+    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, 1);
+    let vote_b = sign_and_roundtrip_datagrams(&kp_b, vb, slot, bid, 2);
+    let vote_leave = sign_and_roundtrip_datagrams(&kp_leaving, v_leave, slot, bid, 3);
+    let vote_join = sign_and_roundtrip_datagrams(&kp_joining, v_join, slot, bid, 4);
 
     // 60/100 in E and 60/100 in E+1 passes.
     let ok = verify_direct_proof(
@@ -413,7 +442,6 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
         slot,
         bid,
         &[vote_a.clone(), vote_b.clone()],
-        SigningMode::Spec2d40958,
     )
     .expect("exact 60/100 in both epochs must pass");
     assert_eq!(ok.current_epoch_stake, 60);
@@ -432,7 +460,6 @@ fn sixty_percent_quorum_boundaries_and_deduplication() {
             vote_leave, // admitted only in E -> excluded from intersection S
             vote_join,  // admitted only in E+1 -> excluded from intersection S
         ],
-        SigningMode::Spec2d40958,
     )
     .unwrap_err();
     assert_eq!(
@@ -460,6 +487,7 @@ fn large_stake_overflow_safety_and_zero_stake_guard() {
     let stake_b = u64::MAX / 3;
     let rec_e = EpochRecord::new(
         30,
+        epoch_slots(30),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -475,6 +503,7 @@ fn large_stake_overflow_safety_and_zero_stake_guard() {
     );
     let rec_e1 = EpochRecord::new(
         31,
+        epoch_slots(31),
         [
             AdmittedValidator {
                 vote_account: va,
@@ -491,22 +520,14 @@ fn large_stake_overflow_safety_and_zero_stake_guard() {
 
     let slot = 3000;
     let bid = block_id(30, slot);
-    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, SigningMode::Spec2d40958, 6);
-    let proof = verify_direct_proof(
-        &rec_e,
-        &rec_e1,
-        slot,
-        bid,
-        &[vote_a],
-        SigningMode::Spec2d40958,
-    )
-    .expect("u128 multiplication must not overflow on near-u64::MAX stake");
+    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, 6);
+    let proof = verify_direct_proof(&rec_e, &rec_e1, slot, bid, &[vote_a])
+        .expect("u128 multiplication must not overflow on near-u64::MAX stake");
     assert_eq!(proof.current_epoch_stake, u128::from(stake_a));
 
     // Empty epoch record (total == 0) MUST NOT vacuously pass 5*0 >= 3*0.
-    let empty_e = EpochRecord::new(30, []);
-    let err = verify_direct_proof(&empty_e, &rec_e1, slot, bid, &[], SigningMode::Spec2d40958)
-        .unwrap_err();
+    let empty_e = EpochRecord::new(30, epoch_slots(30), []);
+    let err = verify_direct_proof(&empty_e, &rec_e1, slot, bid, &[]).unwrap_err();
     assert_eq!(err, VerifyError::ZeroTotalStake { epoch: 30 });
 }
 
@@ -519,7 +540,7 @@ fn wire_and_reassembly_adversarial_cases() {
     let va = vote_account(7);
     let slot = 7000;
     let bid = block_id(7, slot);
-    let sig = kp.sign_pqf_vote(slot, &bid, &va, SigningMode::Spec2d40958, seed(72));
+    let sig = kp.sign_pqf_vote(slot, &bid, seed(72));
     let vote = PqfVote {
         slot,
         block_id: bid,
@@ -528,20 +549,35 @@ fn wire_and_reassembly_adversarial_cases() {
     };
     let d = vote.to_datagrams(TEST_SHRED_VERSION);
 
+    let vb = vote_account(8);
+    let peers = peers(7_000..7_100, &[va, vb]);
+    let peer = identity(&va);
+
+    // The exact merged layout: 44-byte header without the vote account.
+    assert_eq!(d.each_ref().map(Vec::len), [1_124, 1_124, 304]);
+    assert_eq!(d[1][..2], [2, 1]);
+    assert_eq!(d[1][2..4], TEST_SHRED_VERSION.to_le_bytes());
+    assert_eq!(d[1][4..12], slot.to_le_bytes());
+    assert_eq!(d[1][12..44], bid);
+    assert_eq!(d[1][44..], sig[1_080..2_160]);
+
     // Out-of-order delivery (2 -> 0 -> duplicate 0 -> 1) succeeds.
     let mut r = VoteReassembler::new(TEST_SHRED_VERSION, 4);
-    assert_eq!(r.ingest_datagram(&d[2]).unwrap(), None);
-    assert_eq!(r.ingest_datagram(&d[0]).unwrap(), None);
-    assert_eq!(r.ingest_datagram(&d[0]).unwrap(), None); // identical duplicate is idempotent
-    assert_eq!(r.ingest_datagram(&d[1]).unwrap(), Some(vote.clone()));
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[2]).unwrap(), None);
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None);
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None); // identical duplicate is idempotent
+    assert_eq!(
+        r.ingest_datagram(&peers, &peer, &d[1]).unwrap(),
+        Some(vote.clone())
+    );
 
     // Conflicting duplicate chunk 0 is rejected.
     let mut r2 = VoteReassembler::new(TEST_SHRED_VERSION, 4);
-    assert_eq!(r2.ingest_datagram(&d[0]).unwrap(), None);
+    assert_eq!(r2.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None);
     let mut bad_d0 = d[0].clone();
     bad_d0[VOTE_CHUNK_HEADER_LEN] ^= 0x01;
     assert_eq!(
-        r2.ingest_datagram(&bad_d0).unwrap_err(),
+        r2.ingest_datagram(&peers, &peer, &bad_d0).unwrap_err(),
         ReassemblyError::ConflictingChunk { chunk_index: 0 }
     );
 
@@ -561,13 +597,13 @@ fn wire_and_reassembly_adversarial_cases() {
         WireError::InvalidChunkIndex(3)
     );
 
-    // Truncated and oversized chunks (1155 B, 1157 B, 335 B, 337 B).
+    // Truncated and oversized chunks (one byte short and one byte long).
     assert_eq!(
         PqfVoteChunk::decode(&d[0][..CHUNK_0_DATAGRAM_LEN - 1], TEST_SHRED_VERSION).unwrap_err(),
         WireError::InvalidDatagramLength {
             chunk_index: 0,
-            actual: 1155,
-            expected: 1156,
+            actual: 1123,
+            expected: 1124,
         }
     );
     let mut oversized_c2 = d[2].clone();
@@ -576,8 +612,8 @@ fn wire_and_reassembly_adversarial_cases() {
         PqfVoteChunk::decode(&oversized_c2, TEST_SHRED_VERSION).unwrap_err(),
         WireError::InvalidDatagramLength {
             chunk_index: 2,
-            actual: 337,
-            expected: 336,
+            actual: 305,
+            expected: 304,
         }
     );
 
@@ -590,22 +626,64 @@ fn wire_and_reassembly_adversarial_cases() {
         }
     );
 
-    // Bounded reassembly buffer rejects new partial votes once full.
+    // A chunk in the earlier draft's format, with the vote account in the header, is dropped.
+    let mut draft = d[0].clone();
+    draft.splice(44..44, va);
+    assert!(matches!(
+        PqfVoteChunk::decode(&draft, TEST_SHRED_VERSION),
+        Err(WireError::InvalidDatagramLength { actual: 1156, .. })
+    ));
+
+    // Each voter's incomplete votes are bounded, and one full voter does not block another.
     let mut tiny = VoteReassembler::new(TEST_SHRED_VERSION, 1);
-    assert_eq!(tiny.ingest_datagram(&d[0]).unwrap(), None);
+    assert_eq!(tiny.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None);
     let other_vote = PqfVote {
-        slot: slot + 1,
-        block_id: block_id(8, slot + 1),
+        slot,
+        block_id: block_id(8, slot),
         vote_account: va,
         signature: sig,
     };
     let d_other = other_vote.to_datagrams(TEST_SHRED_VERSION);
     assert_eq!(
-        tiny.ingest_datagram(&d_other[0]).unwrap_err(),
+        tiny.ingest_datagram(&peers, &peer, &d_other[0])
+            .unwrap_err(),
         ReassemblyError::BufferFull { max_entries: 1 }
     );
-    assert_eq!(tiny.prune_below_slot(slot + 1), 1);
+    assert_eq!(
+        tiny.ingest_datagram(&peers, &identity(&vb), &d[0]).unwrap(),
+        None
+    );
+    assert_eq!(tiny.in_flight_len(), 2);
+    assert_eq!(tiny.prune_below_slot(slot + 1), 2);
     assert_eq!(tiny.in_flight_len(), 0);
+
+    // A vote that lost a chunk does not block the voter's later votes, but an older vote
+    // cannot push out a newer one.
+    let later = PqfVote {
+        slot: slot + 1,
+        block_id: block_id(8, slot + 1),
+        vote_account: va,
+        signature: sig,
+    };
+    let d_later = later.to_datagrams(TEST_SHRED_VERSION);
+    assert_eq!(tiny.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None);
+    assert_eq!(
+        tiny.ingest_datagram(&peers, &peer, &d_later[0]).unwrap(),
+        None
+    );
+    assert_eq!(tiny.in_flight_len(), 1);
+    assert_eq!(
+        tiny.ingest_datagram(&peers, &peer, &d[1]).unwrap_err(),
+        ReassemblyError::BufferFull { max_entries: 1 }
+    );
+    assert_eq!(
+        tiny.ingest_datagram(&peers, &peer, &d_later[1]).unwrap(),
+        None
+    );
+    assert_eq!(
+        tiny.ingest_datagram(&peers, &peer, &d_later[2]).unwrap(),
+        Some(later)
+    );
 }
 
 /// 7. Cryptographic adversarial tests: wrong domain context, tampered signature,
@@ -619,7 +697,7 @@ fn crypto_adversarial_and_equivocation_cases() {
     let msg = encode_signing_message(slot, &bid);
 
     // Valid signature verifies with ALPENGLOW_PQF, fails with wrong or empty context.
-    let valid_sig = kp.sign_pqf_vote(slot, &bid, &va, SigningMode::Spec2d40958, seed(82));
+    let valid_sig = kp.sign_pqf_vote(slot, &bid, seed(82));
     assert!(kp
         .public
         .verify_raw(&msg, &valid_sig, ALPENGLOW_PQF_CONTEXT));
@@ -628,22 +706,19 @@ fn crypto_adversarial_and_equivocation_cases() {
 
     // Signature created with wrong context fails SIMD-0772 verifier.
     let wrong_ctx_sig = kp.sign_raw_deterministic(&msg, b"WRONG_CTX", seed(83));
-    assert!(!kp
-        .public
-        .verify_pqf_vote(slot, &bid, &va, &wrong_ctx_sig, SigningMode::Spec2d40958));
+    assert!(!kp.public.verify_pqf_vote(slot, &bid, &wrong_ctx_sig));
 
     // Single-bit signature tamper fails.
     let mut tampered_sig = valid_sig;
     tampered_sig[ML_DSA_44_SIG_LEN / 2] ^= 0x80;
-    assert!(!kp
-        .public
-        .verify_pqf_vote(slot, &bid, &va, &tampered_sig, SigningMode::Spec2d40958));
+    assert!(!kp.public.verify_pqf_vote(slot, &bid, &tampered_sig));
 
     // Conflicting direct proof for the same slot with a different block_id is rejected.
-    let mut tracker = CrossEpochFinalityTracker::new(40, SigningMode::Spec2d40958);
-    for e in [40, 41] {
+    let mut tracker = CrossEpochFinalityTracker::new(80);
+    for e in [80, 81] {
         tracker.insert_epoch_record(EpochRecord::new(
             e,
+            epoch_slots(e),
             [AdmittedValidator {
                 vote_account: va,
                 stake: 100,
@@ -657,10 +732,10 @@ fn crypto_adversarial_and_equivocation_cases() {
         vote_account: va,
         signature: valid_sig,
     };
-    tracker.submit_direct_proof(40, slot, bid, &[v1]).unwrap();
+    tracker.submit_direct_proof(80, slot, bid, &[v1]).unwrap();
 
     let alt_bid = block_id(99, slot);
-    let alt_sig = kp.sign_pqf_vote(slot, &alt_bid, &va, SigningMode::Spec2d40958, seed(84));
+    let alt_sig = kp.sign_pqf_vote(slot, &alt_bid, seed(84));
     let v2 = PqfVote {
         slot,
         block_id: alt_bid,
@@ -669,7 +744,7 @@ fn crypto_adversarial_and_equivocation_cases() {
     };
     assert_eq!(
         tracker
-            .submit_direct_proof(40, slot, alt_bid, &[v2])
+            .submit_direct_proof(80, slot, alt_bid, &[v2])
             .unwrap_err(),
         VerifyError::ConflictingSlotProof { slot }
     );
@@ -684,11 +759,19 @@ fn registration_pda_and_instruction_conformance() {
     assert_eq!(pk_bytes.len(), ML_DSA_44_PK_LEN);
 
     // Instruction encoding & trailing bytes tolerance.
+    let account = vote_account(9);
+    let message = encode_pop_message(&account, &pk_bytes);
+    assert_eq!(message.len(), 1_344);
+    let proof_of_possession =
+        kp.sign_raw_deterministic(&message, ALPENGLOW_PQ_POP_CONTEXT, seed(92));
     let ix = RegisterMlDsa44PubkeyIx {
         public_key: pk_bytes,
+        proof_of_possession,
     };
     let encoded_ix = ix.encode();
-    assert_eq!(encoded_ix.len(), 1_316);
+    assert_eq!(encoded_ix.len(), 3_736);
+    assert_eq!(encoded_ix[4..1_316], pk_bytes);
+    assert_eq!(encoded_ix[1_316..], proof_of_possession);
     assert_eq!(
         &encoded_ix[0..4],
         &REGISTER_INSTRUCTION_DISCRIMINANT.to_le_bytes()
@@ -700,10 +783,10 @@ fn registration_pda_and_instruction_conformance() {
     assert_eq!(RegisterMlDsa44PubkeyIx::decode(&with_trailing).unwrap(), ix);
 
     assert_eq!(
-        RegisterMlDsa44PubkeyIx::decode(&encoded_ix[..1_315]).unwrap_err(),
+        RegisterMlDsa44PubkeyIx::decode(&encoded_ix[..3_735]).unwrap_err(),
         RegistrationError::InstructionTooShort {
-            actual: 1_315,
-            minimum: 1_316,
+            actual: 3_735,
+            minimum: 3_736,
         }
     );
 
@@ -711,8 +794,32 @@ fn registration_pda_and_instruction_conformance() {
     bad_disc_ix[0] = 20;
     assert_eq!(
         RegisterMlDsa44PubkeyIx::decode(&bad_disc_ix).unwrap_err(),
-        RegistrationError::InvalidInstructionDiscriminant(20)
+        RegistrationError::InvalidInstructionDiscriminant {
+            got: 20,
+            expected: 21,
+        }
     );
+
+    // The proof holds only for this vote account, this key and this context.
+    let bad = Err(RegistrationError::InvalidProofOfPossession);
+    assert_eq!(ix.verify_proof(&account), Ok(()));
+    assert_eq!(ix.verify_proof(&vote_account(10)), bad);
+    let mut other = ix.clone();
+    other.public_key = MlDsa44Keypair::from_seed(seed(93)).public.to_bytes();
+    assert_eq!(other.verify_proof(&account), bad);
+    let mut other = ix.clone();
+    other.proof_of_possession =
+        kp.sign_raw_deterministic(&message, ALPENGLOW_PQF_CONTEXT, seed(92));
+    assert_eq!(other.verify_proof(&account), bad);
+    let mut other = ix.clone();
+    other.proof_of_possession[0] ^= 1;
+    assert_eq!(other.verify_proof(&account), bad);
+
+    // Unregister is a bare discriminant.
+    assert_eq!(decode_unregister(&[0x16, 0, 0, 0]), Ok(()));
+    assert_eq!(decode_unregister(&[0x16, 0, 0, 0, 0xFF]), Ok(()));
+    assert!(decode_unregister(&[0x16, 0, 0]).is_err());
+    assert!(decode_unregister(&encoded_ix).is_err());
 
     // Registration PDA exact length & PQF1 discriminant.
     let pda = RegistrationPdaData {
@@ -745,107 +852,44 @@ fn registration_pda_and_instruction_conformance() {
     assert_eq!(CONSENSUS_ENVELOPE_VERSION, 2);
 }
 
-/// 9. Spec security edge case (flagged by bw-solana and 0xNyk on PR #772):
-///    In commit 2d40958, RegisterMlDsa44Pubkey has no Proof of Possession and M omits vote_account.
-///    If two distinct vote accounts register the exact same ML-DSA-44 public key, one signature
-///    can be replayed under both vote accounts in Spec2d40958 mode, whereas binding vote_account
-///    into M' (StrictVoteAccountBinding, 0 extra wire bytes) blocks the replay.
+/// 9. Accounts that share an ML-DSA-44 key are all excluded, whatever their stake. Votes do not
+///    name the vote account in the signed message, so without this rule one signature could
+///    count for both accounts.
 #[test]
-fn duplicate_pubkey_cross_account_replay_edge_case() {
-    let shared_kp = MlDsa44Keypair::from_seed(seed(99));
-    let va = vote_account(0x11);
-    let vb = vote_account(0x22);
-
-    let make_rec = |epoch: u64| {
-        EpochRecord::new(
-            epoch,
-            [
-                AdmittedValidator {
-                    vote_account: va,
-                    stake: 35,
-                    public_key: shared_kp.public.clone(),
-                },
-                AdmittedValidator {
-                    vote_account: vb,
-                    stake: 35,
-                    public_key: shared_kp.public.clone(),
-                },
-                AdmittedValidator {
-                    vote_account: vote_account(0x33),
-                    stake: 30,
-                    public_key: MlDsa44Keypair::from_seed(seed(100)).public,
-                },
-            ],
-        )
+fn accounts_that_share_a_key_are_all_excluded() {
+    let shared = MlDsa44Keypair::from_seed(seed(99));
+    let unique = MlDsa44Keypair::from_seed(seed(100));
+    let (va, vb, vc) = (vote_account(1), vote_account(2), vote_account(3));
+    let validator = |vote_account, stake, kp: &MlDsa44Keypair| AdmittedValidator {
+        vote_account,
+        stake,
+        public_key: kp.public.clone(),
     };
-    let rec_e = make_rec(50);
-    let rec_e1 = make_rec(51);
-
+    let eligible = vec![
+        validator(va, 1_000, &shared),
+        validator(vb, 1, &shared),
+        validator(vc, 30, &unique),
+    ];
     let slot = 5050;
     let bid = block_id(50, slot);
+    let signature = shared.sign_pqf_vote(slot, &bid, seed(101));
+    let votes = [va, vb].map(|vote_account| PqfVote {
+        slot,
+        block_id: bid,
+        vote_account,
+        signature,
+    });
 
-    // Under Spec2d40958, A's single signature is replayable as B's vote.
-    let sig_spec = shared_kp.sign_pqf_vote(slot, &bid, &va, SigningMode::Spec2d40958, seed(101));
-    let vote_a = PqfVote {
-        slot,
-        block_id: bid,
-        vote_account: va,
-        signature: sig_spec,
-    };
-    let replayed_as_b = PqfVote {
-        slot,
-        block_id: bid,
-        vote_account: vb,
-        signature: sig_spec, // exact same signature bytes!
-    };
-    let spec_proof = verify_direct_proof(
-        &rec_e,
-        &rec_e1,
-        slot,
-        bid,
-        &[vote_a, replayed_as_b],
-        SigningMode::Spec2d40958,
-    )
-    .expect("under commit 2d40958 without vote_account binding, replay satisfies 70/100");
-    assert_eq!(spec_proof.current_epoch_stake, 70);
+    // The danger: a record that skips the rule counts one signature twice.
+    let unsafe_records = [50, 51].map(|e| EpochRecord::new(e, epoch_slots(e), eligible.clone()));
+    let proof =
+        verify_direct_proof(&unsafe_records[0], &unsafe_records[1], slot, bid, &votes).unwrap();
+    assert_eq!(proof.valid_signer_count, 2);
 
-    // Under StrictVoteAccountBinding (0 extra wire bytes), replaying A's signature as B fails.
-    let sig_strict = shared_kp.sign_pqf_vote(
-        slot,
-        &bid,
-        &va,
-        SigningMode::StrictVoteAccountBinding,
-        seed(102),
-    );
-    let strict_a = PqfVote {
-        slot,
-        block_id: bid,
-        vote_account: va,
-        signature: sig_strict,
-    };
-    let strict_replayed_b = PqfVote {
-        slot,
-        block_id: bid,
-        vote_account: vb,
-        signature: sig_strict,
-    };
-    let err = verify_direct_proof(
-        &rec_e,
-        &rec_e1,
-        slot,
-        bid,
-        &[strict_a, strict_replayed_b],
-        SigningMode::StrictVoteAccountBinding,
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        VerifyError::InsufficientCurrentEpochStake {
-            epoch: 50,
-            signed_stake: 35,
-            total_stake: 100,
-        }
-    );
+    let admitted = exclude_shared_keys(eligible);
+    assert_eq!(admitted, vec![validator(vc, 30, &unique)]);
+    let records = [50, 51].map(|e| EpochRecord::new(e, epoch_slots(e), admitted.clone()));
+    assert!(verify_direct_proof(&records[0], &records[1], slot, bid, &votes).is_err());
 }
 
 /// 10. Missing epoch records (E or E+1 unavailable) and pre-activation epoch rejection.
@@ -855,9 +899,9 @@ fn missing_epoch_record_and_pre_activation_rejection() {
     let va = vote_account(0xAA);
     let slot = 1000;
     let bid = block_id(10, slot);
-    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, SigningMode::Spec2d40958, 112);
+    let vote_a = sign_and_roundtrip_datagrams(&kp_a, va, slot, bid, 112);
 
-    let mut tracker = CrossEpochFinalityTracker::new(10, SigningMode::Spec2d40958);
+    let mut tracker = CrossEpochFinalityTracker::new(10);
     assert_eq!(
         tracker
             .submit_direct_proof(9, slot, bid, std::slice::from_ref(&vote_a))
@@ -871,6 +915,7 @@ fn missing_epoch_record_and_pre_activation_rejection() {
     // Epoch 10 record loaded, but Epoch 11 record is not yet available -> verifier MUST wait.
     tracker.insert_epoch_record(EpochRecord::new(
         10,
+        epoch_slots(10),
         [AdmittedValidator {
             vote_account: va,
             stake: 100,
@@ -888,6 +933,7 @@ fn missing_epoch_record_and_pre_activation_rejection() {
     // Once Epoch 11 record arrives, the exact same proof succeeds.
     tracker.insert_epoch_record(EpochRecord::new(
         11,
+        epoch_slots(11),
         [AdmittedValidator {
             vote_account: va,
             stake: 100,
@@ -907,6 +953,7 @@ fn inconsistent_vote_target_is_rejected() {
     let va = vote_account(0xAB);
     let rec_e = EpochRecord::new(
         60,
+        epoch_slots(60),
         [AdmittedValidator {
             vote_account: va,
             stake: 100,
@@ -915,6 +962,7 @@ fn inconsistent_vote_target_is_rejected() {
     );
     let rec_e1 = EpochRecord::new(
         61,
+        epoch_slots(61),
         [AdmittedValidator {
             vote_account: va,
             stake: 100,
@@ -925,19 +973,101 @@ fn inconsistent_vote_target_is_rejected() {
     let slot = 6000;
     let bid = block_id(60, slot);
     let wrong_bid = block_id(61, slot);
-    let vote_wrong =
-        sign_and_roundtrip_datagrams(&kp_a, va, slot, wrong_bid, SigningMode::Spec2d40958, 122);
+    let vote_wrong = sign_and_roundtrip_datagrams(&kp_a, va, slot, wrong_bid, 122);
 
     assert_eq!(
-        verify_direct_proof(
-            &rec_e,
-            &rec_e1,
-            slot,
-            bid,
-            &[vote_wrong],
-            SigningMode::Spec2d40958
-        )
-        .unwrap_err(),
+        verify_direct_proof(&rec_e, &rec_e1, slot, bid, &[vote_wrong]).unwrap_err(),
         VerifyError::InconsistentVoteTarget
+    );
+}
+
+/// 12. The voter comes from the peer's identity in the epoch of the vote's slot, and chunks from
+///     different voters are never combined.
+#[test]
+fn voters_are_resolved_from_the_peer_identity() {
+    let kp = MlDsa44Keypair::from_seed(seed(131));
+    let (va, vb) = (vote_account(1), vote_account(2));
+    let peer = [7u8; 32];
+    let slot = 1_099; // the last slot of the first epoch
+    let vote = PqfVote {
+        slot,
+        block_id: block_id(1, slot),
+        vote_account: va,
+        signature: kp.sign_pqf_vote(slot, &block_id(1, slot), seed(132)),
+    };
+    let d = vote.to_datagrams(TEST_SHRED_VERSION);
+
+    // The same identity votes for another account in the next epoch.
+    let mut peers = PeerMap::default();
+    peers.insert_epoch(1_000..1_100, [(peer, va), ([8; 32], vb)]);
+    peers.insert_epoch(1_100..1_200, [(peer, vb)]);
+    assert_eq!(peers.vote_account(1_099, &peer), Some(va));
+    assert_eq!(peers.vote_account(1_100, &peer), Some(vb));
+    assert_eq!(peers.vote_account(1_200, &peer), None);
+
+    let mut r = VoteReassembler::new(TEST_SHRED_VERSION, 4);
+    let unknown = ReassemblyError::UnknownPeer { slot };
+    assert_eq!(
+        r.ingest_datagram(&peers, &[9; 32], &d[0]).unwrap_err(),
+        unknown
+    );
+    assert_eq!(r.in_flight_len(), 0);
+
+    // Two chunks from one voter and the third from another stay two incomplete votes.
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[0]).unwrap(), None);
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[1]).unwrap(), None);
+    assert_eq!(r.ingest_datagram(&peers, &[8; 32], &d[2]).unwrap(), None);
+    assert_eq!(r.in_flight_len(), 2);
+    assert_eq!(r.ingest_datagram(&peers, &peer, &d[2]).unwrap(), Some(vote));
+}
+
+/// 13. A proof only counts for the epoch its slot belongs to, even if the same keys and stake
+///     would verify it in another one, and the second record must be the next epoch's.
+#[test]
+fn a_proof_cannot_fill_another_epochs_gap() {
+    let kp = MlDsa44Keypair::from_seed(seed(141));
+    let va = vote_account(1);
+    let record = |epoch: u64| {
+        EpochRecord::new(
+            epoch,
+            epoch_slots(epoch),
+            [AdmittedValidator {
+                vote_account: va,
+                stake: 100,
+                public_key: kp.public.clone(),
+            }],
+        )
+    };
+    let mut tracker = CrossEpochFinalityTracker::new(10);
+    for epoch in 10..=13 {
+        tracker.insert_epoch_record(record(epoch));
+    }
+    let (first, later) = (1_000, 1_200);
+    let vote = |slot: u64| sign_and_roundtrip_datagrams(&kp, va, slot, block_id(1, slot), 142);
+    tracker
+        .submit_direct_proof(10, first, block_id(1, first), &[vote(first)])
+        .unwrap();
+
+    // Slot 1200 is the first slot of epoch 12, so it cannot fill the gap in epoch 11.
+    let bid = block_id(1, later);
+    assert_eq!(
+        tracker
+            .submit_direct_proof(11, later, bid, &[vote(later)])
+            .unwrap_err(),
+        VerifyError::SlotOutsideEpoch {
+            slot: later,
+            epoch: 11
+        }
+    );
+    assert_eq!(tracker.highest_contiguous_epoch(), Some(10));
+    let out = tracker
+        .submit_direct_proof(12, later, bid, &[vote(later)])
+        .unwrap();
+    assert!(out.withheld_due_to_gap);
+    assert_eq!(out.highest_reportable.unwrap().slot, first);
+
+    assert_eq!(
+        verify_direct_proof(&record(12), &record(14), later, bid, &[vote(later)]).unwrap_err(),
+        VerifyError::MissingEpochRecord { epoch: 13 }
     );
 }

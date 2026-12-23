@@ -2,7 +2,7 @@ use fips204::ml_dsa_44;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 
 use crate::error::RegistrationError;
-use crate::wire::{encode_signing_message, encode_strict_signing_message, BlockId, VoteAccount};
+use crate::wire::{encode_signing_message, BlockId};
 
 /// FIPS 204 ML-DSA-44 public key length in bytes.
 pub const ML_DSA_44_PK_LEN: usize = 1_312;
@@ -10,20 +10,11 @@ pub const ML_DSA_44_PK_LEN: usize = 1_312;
 /// FIPS 204 ML-DSA-44 signature length in bytes.
 pub const ML_DSA_44_SIG_LEN: usize = 2_420;
 
-/// SIMD-0772 domain separation context string (13 ASCII bytes).
+/// SIMD-0772 context string for finalization votes (13 ASCII bytes).
 pub const ALPENGLOW_PQF_CONTEXT: &[u8] = b"ALPENGLOW_PQF";
 
-/// Signing mode controlling whether `vote_account` is bound into message `M`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SigningMode {
-    /// Exact SIMD-0772 commit 2d40958 specification: `M = slot (u64 LE) || block_id ([u8; 32])`.
-    #[default]
-    Spec2d40958,
-    /// Hardened mode proposed in PR #772 review (0 extra wire bytes):
-    /// `M' = slot (u64 LE) || block_id ([u8; 32]) || vote_account ([u8; 32])`.
-    /// Prevents cross-account signature replay when two vote accounts register the same key.
-    StrictVoteAccountBinding,
-}
+/// SIMD-0772 context string for proofs of possession (16 ASCII bytes).
+pub const ALPENGLOW_PQ_POP_CONTEXT: &[u8] = b"ALPENGLOW_PQ_POP";
 
 /// Validated FIPS 204 ML-DSA-44 public key wrapper.
 #[derive(Clone)]
@@ -76,20 +67,10 @@ impl MlDsa44PublicKey {
         &self,
         slot: u64,
         block_id: &BlockId,
-        vote_account: &VoteAccount,
         signature: &[u8; ML_DSA_44_SIG_LEN],
-        mode: SigningMode,
     ) -> bool {
-        match mode {
-            SigningMode::Spec2d40958 => {
-                let msg = encode_signing_message(slot, block_id);
-                self.verify_raw(&msg, signature, ALPENGLOW_PQF_CONTEXT)
-            }
-            SigningMode::StrictVoteAccountBinding => {
-                let msg = encode_strict_signing_message(slot, block_id, vote_account);
-                self.verify_raw(&msg, signature, ALPENGLOW_PQF_CONTEXT)
-            }
-        }
+        let msg = encode_signing_message(slot, block_id);
+        self.verify_raw(&msg, signature, ALPENGLOW_PQF_CONTEXT)
     }
 }
 
@@ -128,19 +109,9 @@ impl MlDsa44Keypair {
         &self,
         slot: u64,
         block_id: &BlockId,
-        vote_account: &VoteAccount,
-        mode: SigningMode,
         sign_seed: [u8; 32],
     ) -> [u8; ML_DSA_44_SIG_LEN] {
-        match mode {
-            SigningMode::Spec2d40958 => {
-                let msg = encode_signing_message(slot, block_id);
-                self.sign_raw_deterministic(&msg, ALPENGLOW_PQF_CONTEXT, sign_seed)
-            }
-            SigningMode::StrictVoteAccountBinding => {
-                let msg = encode_strict_signing_message(slot, block_id, vote_account);
-                self.sign_raw_deterministic(&msg, ALPENGLOW_PQF_CONTEXT, sign_seed)
-            }
-        }
+        let msg = encode_signing_message(slot, block_id);
+        self.sign_raw_deterministic(&msg, ALPENGLOW_PQF_CONTEXT, sign_seed)
     }
 }

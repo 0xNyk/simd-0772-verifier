@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
-use crate::crypto::{MlDsa44PublicKey, SigningMode};
+use crate::crypto::{MlDsa44PublicKey, ML_DSA_44_PK_LEN};
 use crate::error::VerifyError;
 use crate::wire::{BlockId, PqfVote, VoteAccount};
 
@@ -12,6 +13,22 @@ pub struct AdmittedValidator {
     pub public_key: MlDsa44PublicKey,
 }
 
+/// Applies SIMD-0772's key uniqueness rule for admission: if two or more vote accounts
+/// register the same ML-DSA-44 key, all of them are excluded, whatever their stake.
+///
+/// Call this on every otherwise eligible account, before ranking by stake. Without it one
+/// signature could count for several accounts.
+pub fn exclude_shared_keys(eligible: Vec<AdmittedValidator>) -> Vec<AdmittedValidator> {
+    let mut uses: HashMap<[u8; ML_DSA_44_PK_LEN], usize> = HashMap::new();
+    for v in &eligible {
+        *uses.entry(v.public_key.to_bytes()).or_default() += 1;
+    }
+    eligible
+        .into_iter()
+        .filter(|v| uses[&v.public_key.to_bytes()] == 1)
+        .collect()
+}
+
 /// Authenticated epoch stake and ML-DSA-44 key snapshot for a single epoch.
 ///
 /// Storing one immutable `EpochRecord` per epoch (rather than a single mutable
@@ -19,13 +36,21 @@ pub struct AdmittedValidator {
 #[derive(Debug, Clone)]
 pub struct EpochRecord {
     pub epoch: u64,
+    slots: Range<u64>,
     validators: HashMap<VoteAccount, AdmittedValidator>,
     total_admitted_stake: u128,
 }
 
 impl EpochRecord {
-    /// Builds an `EpochRecord` from the VAT-admitted validator set for `epoch`.
-    pub fn new(epoch: u64, admitted: impl IntoIterator<Item = AdmittedValidator>) -> Self {
+    /// Builds an `EpochRecord` from the VAT-admitted validator set for `epoch`,
+    /// which covers `slots`.
+    ///
+    /// The set must already have unique keys, see [`exclude_shared_keys`].
+    pub fn new(
+        epoch: u64,
+        slots: Range<u64>,
+        admitted: impl IntoIterator<Item = AdmittedValidator>,
+    ) -> Self {
         let mut validators = HashMap::new();
         let mut total_admitted_stake: u128 = 0;
         for v in admitted {
@@ -36,6 +61,7 @@ impl EpochRecord {
         }
         Self {
             epoch,
+            slots,
             validators,
             total_admitted_stake,
         }
@@ -78,11 +104,13 @@ pub struct VerifiedDirectProof {
 /// Verifies a direct post-quantum proof against authenticated records for `epoch E`
 /// and `epoch E + 1` using exact SIMD-0772 rules:
 ///
-/// 1. Every vote must target the same `(slot, block_id)`.
-/// 2. Each vote account is counted at most once (duplicates are deduplicated).
-/// 3. Only vote accounts admitted in BOTH `E` and `E + 1` contribute to `S`.
-/// 4. Each signature is verified against the vote account's ML-DSA-44 key in `E`.
-/// 5. Both exact integer inequalities must hold (with non-zero total stake):
+/// 1. `slot` must belong to epoch `E`. Votes sign the slot but not the epoch, so without this
+///    check a proof from one epoch could stand in for another with the same keys.
+/// 2. Every vote must target the same `(slot, block_id)`.
+/// 3. Each vote account is counted at most once (duplicates are deduplicated).
+/// 4. Only vote accounts admitted in BOTH `E` and `E + 1` contribute to `S`.
+/// 5. Each signature is verified against the vote account's ML-DSA-44 key in `E`.
+/// 6. Both exact integer inequalities must hold (with non-zero total stake):
 ///    `5 * stake(E, S) >= 3 * total(E)` and `5 * stake(E + 1, S) >= 3 * total(E + 1)`.
 pub fn verify_direct_proof(
     epoch_e: &EpochRecord,
@@ -90,8 +118,18 @@ pub fn verify_direct_proof(
     slot: u64,
     block_id: BlockId,
     votes: &[PqfVote],
-    mode: SigningMode,
 ) -> Result<VerifiedDirectProof, VerifyError> {
+    if epoch_e_plus_1.epoch != epoch_e.epoch + 1 {
+        return Err(VerifyError::MissingEpochRecord {
+            epoch: epoch_e.epoch + 1,
+        });
+    }
+    if !epoch_e.slots.contains(&slot) {
+        return Err(VerifyError::SlotOutsideEpoch {
+            slot,
+            epoch: epoch_e.epoch,
+        });
+    }
     if epoch_e.total_stake() == 0 {
         return Err(VerifyError::ZeroTotalStake {
             epoch: epoch_e.epoch,
@@ -126,13 +164,10 @@ pub fn verify_direct_proof(
         };
 
         // Verify signature using the vote account's ML-DSA-44 public key from epoch E.
-        if val_e.public_key.verify_pqf_vote(
-            slot,
-            &block_id,
-            &vote.vote_account,
-            &vote.signature,
-            mode,
-        ) {
+        if val_e
+            .public_key
+            .verify_pqf_vote(slot, &block_id, &vote.signature)
+        {
             seen_signers.insert(vote.vote_account);
             stake_e += u128::from(val_e.stake);
             stake_e_plus_1 += u128::from(val_e1.stake);
@@ -193,7 +228,6 @@ pub struct SubmissionOutcome {
 #[derive(Debug)]
 pub struct CrossEpochFinalityTracker {
     activation_epoch: u64,
-    signing_mode: SigningMode,
     /// Historical per-epoch authenticated stake and ML-DSA-44 key records.
     epoch_records: BTreeMap<u64, EpochRecord>,
     /// Verified direct proofs per epoch, keyed by slot.
@@ -207,10 +241,9 @@ pub struct CrossEpochFinalityTracker {
 
 impl CrossEpochFinalityTracker {
     /// Creates a new tracker starting at `activation_epoch`.
-    pub fn new(activation_epoch: u64, signing_mode: SigningMode) -> Self {
+    pub fn new(activation_epoch: u64) -> Self {
         Self {
             activation_epoch,
-            signing_mode,
             epoch_records: BTreeMap::new(),
             verified_by_epoch: BTreeMap::new(),
             highest_contiguous_epoch: None,
@@ -274,14 +307,7 @@ impl CrossEpochFinalityTracker {
             .get(&next_epoch)
             .ok_or(VerifyError::MissingEpochRecord { epoch: next_epoch })?;
 
-        let proof = verify_direct_proof(
-            record_e,
-            record_e1,
-            slot,
-            block_id,
-            votes,
-            self.signing_mode,
-        )?;
+        let proof = verify_direct_proof(record_e, record_e1, slot, block_id, votes)?;
 
         // Guard against conflicting proofs at the same slot.
         let epoch_proofs = self.verified_by_epoch.entry(epoch).or_default();

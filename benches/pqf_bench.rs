@@ -1,8 +1,8 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use simd_0772_verifier::crypto::{MlDsa44Keypair, SigningMode};
-use simd_0772_verifier::reassembly::VoteReassembler;
+use simd_0772_verifier::crypto::MlDsa44Keypair;
+use simd_0772_verifier::reassembly::{PeerMap, VoteReassembler};
 use simd_0772_verifier::verifier::{verify_direct_proof, AdmittedValidator, EpochRecord};
 use simd_0772_verifier::wire::{BlockId, PqfVote, VoteAccount};
 use simd_0772_verifier::SOLANA_SLOT_BUDGET_MS;
@@ -80,7 +80,7 @@ fn build_quorum_fixture(total_validators: usize) -> QuorumFixture {
         if i < quorum_signers {
             let mut sign_seed = seed;
             sign_seed[31] ^= 0xFF;
-            let sig = kp.sign_pqf_vote(slot, &bid, &va, SigningMode::Spec2d40958, sign_seed);
+            let sig = kp.sign_pqf_vote(slot, &bid, sign_seed);
             votes.push(PqfVote {
                 slot,
                 block_id: bid,
@@ -91,8 +91,8 @@ fn build_quorum_fixture(total_validators: usize) -> QuorumFixture {
     }
 
     QuorumFixture {
-        rec_e: EpochRecord::new(100, admitted_e),
-        rec_e1: EpochRecord::new(101, admitted_e1),
+        rec_e: EpochRecord::new(100, slot..slot + 1, admitted_e),
+        rec_e1: EpochRecord::new(101, slot + 1..slot + 2, admitted_e1),
         slot,
         bid,
         votes,
@@ -111,13 +111,10 @@ fn verify_quorum_parallel(fixture: &QuorumFixture, threads: usize) -> usize {
                         fixture.rec_e.get(&v.vote_account),
                         fixture.rec_e1.get(&v.vote_account),
                     ) {
-                        if ve.public_key.verify_pqf_vote(
-                            fixture.slot,
-                            &fixture.bid,
-                            &v.vote_account,
-                            &v.signature,
-                            SigningMode::Spec2d40958,
-                        ) {
+                        if ve
+                            .public_key
+                            .verify_pqf_vote(fixture.slot, &fixture.bid, &v.signature)
+                        {
                             valid += 1;
                         }
                     }
@@ -142,7 +139,7 @@ fn main() {
     let va = [1u8; 32];
     let slot = 123_456;
     let bid = [9u8; 32];
-    let sig = kp.sign_pqf_vote(slot, &bid, &va, SigningMode::Spec2d40958, [8u8; 32]);
+    let sig = kp.sign_pqf_vote(slot, &bid, [8u8; 32]);
     let vote = PqfVote {
         slot,
         block_id: bid,
@@ -150,15 +147,13 @@ fn main() {
         signature: sig,
     };
     let datagrams = vote.to_datagrams(BENCH_SHRED_VERSION);
+    let mut peers = PeerMap::default();
+    peers.insert_epoch(0..slot + 1, [(va, va)]);
 
     let single_sig = measure(50, 1_000, || {
-        let ok = kp.public.verify_pqf_vote(
-            black_box(slot),
-            black_box(&bid),
-            black_box(&va),
-            black_box(&sig),
-            SigningMode::Spec2d40958,
-        );
+        let ok = kp
+            .public
+            .verify_pqf_vote(black_box(slot), black_box(&bid), black_box(&sig));
         assert!(ok);
     });
     println!(
@@ -169,14 +164,16 @@ fn main() {
     let reasm = measure(200, 10_000, || {
         let mut r = VoteReassembler::new(BENCH_SHRED_VERSION, 8);
         assert!(r
-            .ingest_datagram(black_box(&datagrams[0]))
+            .ingest_datagram(&peers, &va, black_box(&datagrams[0]))
             .unwrap()
             .is_none());
         assert!(r
-            .ingest_datagram(black_box(&datagrams[1]))
+            .ingest_datagram(&peers, &va, black_box(&datagrams[1]))
             .unwrap()
             .is_none());
-        let out = r.ingest_datagram(black_box(&datagrams[2])).unwrap();
+        let out = r
+            .ingest_datagram(&peers, &va, black_box(&datagrams[2]))
+            .unwrap();
         black_box(out.expect("must reassemble"));
     });
     println!(
@@ -196,7 +193,6 @@ fn main() {
                 fixture.slot,
                 fixture.bid,
                 &fixture.votes,
-                SigningMode::Spec2d40958,
             )
             .unwrap();
             black_box(proof);
