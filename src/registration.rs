@@ -1,11 +1,52 @@
-use crate::crypto::{MlDsa44PublicKey, ML_DSA_44_PK_LEN};
+use crate::crypto::{
+    MlDsa44PublicKey, ALPENGLOW_PQ_POP_CONTEXT, ML_DSA_44_PK_LEN, ML_DSA_44_SIG_LEN,
+};
 use crate::error::RegistrationError;
+use crate::wire::VoteAccount;
 
 /// VoteInstruction::RegisterMlDsa44Pubkey discriminant (21u32, little-endian 15 00 00 00).
 pub const REGISTER_INSTRUCTION_DISCRIMINANT: u32 = 21;
 
-/// Exact byte length of RegisterMlDsa44Pubkey instruction data (4-byte discriminant + 1,312-byte pubkey).
-pub const REGISTER_INSTRUCTION_MIN_LEN: usize = 4 + ML_DSA_44_PK_LEN;
+/// VoteInstruction::UnregisterMlDsa44Pubkey discriminant (22u32, little-endian 16 00 00 00).
+pub const UNREGISTER_INSTRUCTION_DISCRIMINANT: u32 = 22;
+
+/// Byte length of RegisterMlDsa44Pubkey instruction data: discriminant (4), public key (1,312)
+/// and proof of possession (2,420).
+pub const REGISTER_INSTRUCTION_LEN: usize = 4 + ML_DSA_44_PK_LEN + ML_DSA_44_SIG_LEN;
+
+/// Length of the proof of possession message: vote account address (32) || public key (1,312).
+pub const POP_MESSAGE_LEN: usize = 32 + ML_DSA_44_PK_LEN;
+
+/// Encodes the message that a proof of possession signs with context `ALPENGLOW_PQ_POP`.
+pub fn encode_pop_message(
+    vote_account: &VoteAccount,
+    public_key: &[u8; ML_DSA_44_PK_LEN],
+) -> [u8; POP_MESSAGE_LEN] {
+    let mut msg = [0u8; POP_MESSAGE_LEN];
+    msg[..32].copy_from_slice(vote_account);
+    msg[32..].copy_from_slice(public_key);
+    msg
+}
+
+fn check_instruction(data: &[u8], expected: u32, minimum: usize) -> Result<(), RegistrationError> {
+    if data.len() < minimum {
+        return Err(RegistrationError::InstructionTooShort {
+            actual: data.len(),
+            minimum,
+        });
+    }
+    let got = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if got != expected {
+        return Err(RegistrationError::InvalidInstructionDiscriminant { got, expected });
+    }
+    Ok(())
+}
+
+/// Checks `VoteInstruction::UnregisterMlDsa44Pubkey` data. It has no fields, and trailing
+/// bytes are ignored as for other Vote instructions.
+pub fn decode_unregister(data: &[u8]) -> Result<(), RegistrationError> {
+    check_instruction(data, UNREGISTER_INSTRUCTION_DISCRIMINANT, 4)
+}
 
 /// Registration PDA account discriminant `PQF1` (0x31465150 LE, bytes 50 51 46 31).
 pub const REGISTRATION_PDA_DISCRIMINANT: [u8; 4] = *b"PQF1";
@@ -23,35 +64,54 @@ pub const REGISTRATION_PDA_SEED_TAG: &[u8] = b"pq_finalization_vote_pubkey";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterMlDsa44PubkeyIx {
     pub public_key: [u8; ML_DSA_44_PK_LEN],
+    pub proof_of_possession: [u8; ML_DSA_44_SIG_LEN],
 }
 
 impl RegisterMlDsa44PubkeyIx {
-    /// Encodes the instruction into its canonical 1,316-byte layout.
-    pub fn encode(&self) -> [u8; REGISTER_INSTRUCTION_MIN_LEN] {
-        let mut out = [0u8; REGISTER_INSTRUCTION_MIN_LEN];
+    /// Encodes the instruction into its canonical 3,736-byte layout.
+    pub fn encode(&self) -> [u8; REGISTER_INSTRUCTION_LEN] {
+        let mut out = [0u8; REGISTER_INSTRUCTION_LEN];
         out[0..4].copy_from_slice(&REGISTER_INSTRUCTION_DISCRIMINANT.to_le_bytes());
-        out[4..].copy_from_slice(&self.public_key);
+        out[4..4 + ML_DSA_44_PK_LEN].copy_from_slice(&self.public_key);
+        out[4 + ML_DSA_44_PK_LEN..].copy_from_slice(&self.proof_of_possession);
         out
     }
 
     /// Decodes a `RegisterMlDsa44Pubkey` instruction.
     ///
-    /// Per SIMD-0772, input shorter than 1,316 bytes fails with `InstructionTooShort`,
-    /// while trailing bytes beyond 1,316 are ignored to match other Vote instructions.
+    /// Per SIMD-0772, input shorter than 3,736 bytes fails with `InstructionTooShort`,
+    /// while trailing bytes are ignored to match other Vote instructions. Decoding does not
+    /// check the proof, see [`Self::verify_proof`].
     pub fn decode(data: &[u8]) -> Result<Self, RegistrationError> {
-        if data.len() < REGISTER_INSTRUCTION_MIN_LEN {
-            return Err(RegistrationError::InstructionTooShort {
-                actual: data.len(),
-                minimum: REGISTER_INSTRUCTION_MIN_LEN,
-            });
+        check_instruction(
+            data,
+            REGISTER_INSTRUCTION_DISCRIMINANT,
+            REGISTER_INSTRUCTION_LEN,
+        )?;
+        let mut public_key = [0u8; ML_DSA_44_PK_LEN];
+        public_key.copy_from_slice(&data[4..4 + ML_DSA_44_PK_LEN]);
+        let mut proof_of_possession = [0u8; ML_DSA_44_SIG_LEN];
+        proof_of_possession.copy_from_slice(&data[4 + ML_DSA_44_PK_LEN..REGISTER_INSTRUCTION_LEN]);
+        Ok(Self {
+            public_key,
+            proof_of_possession,
+        })
+    }
+
+    /// Checks that the holder of `public_key` signed for this vote account. SIMD-0772
+    /// requires this before the registration account is created or changed.
+    pub fn verify_proof(&self, vote_account: &VoteAccount) -> Result<(), RegistrationError> {
+        let message = encode_pop_message(vote_account, &self.public_key);
+        let key = MlDsa44PublicKey::from_bytes(self.public_key)?;
+        if key.verify_raw(
+            &message,
+            &self.proof_of_possession,
+            ALPENGLOW_PQ_POP_CONTEXT,
+        ) {
+            Ok(())
+        } else {
+            Err(RegistrationError::InvalidProofOfPossession)
         }
-        let disc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if disc != REGISTER_INSTRUCTION_DISCRIMINANT {
-            return Err(RegistrationError::InvalidInstructionDiscriminant(disc));
-        }
-        let mut pk = [0u8; ML_DSA_44_PK_LEN];
-        pk.copy_from_slice(&data[4..REGISTER_INSTRUCTION_MIN_LEN]);
-        Ok(Self { public_key: pk })
     }
 }
 

@@ -3,10 +3,12 @@ use core::fmt;
 /// Errors returned while decoding or validating SIMD-0772 registration data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationError {
-    /// Instruction data was shorter than the required 1,316 bytes.
+    /// Instruction data was shorter than the instruction needs.
     InstructionTooShort { actual: usize, minimum: usize },
-    /// Instruction discriminant did not equal 21u32 (little-endian).
-    InvalidInstructionDiscriminant(u32),
+    /// Instruction discriminant was not the expected one (21 to register, 22 to unregister).
+    InvalidInstructionDiscriminant { got: u32, expected: u32 },
+    /// The proof of possession does not verify for this vote account and public key.
+    InvalidProofOfPossession,
     /// Registration PDA account data length was not exactly 1,316 bytes.
     InvalidPdaLength { actual: usize, expected: usize },
     /// Registration PDA discriminant did not equal `PQF1` (0x31465150 LE).
@@ -21,13 +23,16 @@ impl fmt::Display for RegistrationError {
             Self::InstructionTooShort { actual, minimum } => {
                 write!(
                     f,
-                    "RegisterMlDsa44Pubkey instruction too short: got {actual} bytes, need at least {minimum}"
+                    "registration instruction too short: got {actual} bytes, need at least {minimum}"
                 )
             }
-            Self::InvalidInstructionDiscriminant(d) => {
+            Self::InvalidProofOfPossession => {
+                write!(f, "invalid ML-DSA-44 proof of possession")
+            }
+            Self::InvalidInstructionDiscriminant { got, expected } => {
                 write!(
                     f,
-                    "invalid VoteInstruction discriminant: got {d}, expected 21"
+                    "invalid VoteInstruction discriminant: got {got}, expected {expected}"
                 )
             }
             Self::InvalidPdaLength { actual, expected } => {
@@ -54,13 +59,13 @@ impl std::error::Error for RegistrationError {}
 /// Errors returned while decoding a SIMD-0772 QUIC datagram chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
-    /// Datagram was shorter than the 76-byte packed header.
+    /// Datagram was shorter than the 44-byte packed header.
     HeaderTooShort { actual: usize, expected: usize },
     /// Consensus envelope version was not 2.
     UnsupportedVersion(u8),
     /// Chunk index was not 0, 1, or 2.
     InvalidChunkIndex(u8),
-    /// Datagram length did not match 76 + expected signature chunk length.
+    /// Datagram length did not match 44 + expected signature chunk length.
     InvalidDatagramLength {
         chunk_index: u8,
         actual: usize,
@@ -112,9 +117,11 @@ impl std::error::Error for WireError {}
 pub enum ReassemblyError {
     /// Underlying datagram failed wire validation.
     Wire(WireError),
+    /// The QUIC peer is not an admitted validator in the epoch of the chunk's slot.
+    UnknownPeer { slot: u64 },
     /// A duplicate chunk arrived with different signature bytes than previously stored.
     ConflictingChunk { chunk_index: u8 },
-    /// The bounded in-flight reassembly buffer is full.
+    /// This voter already has the maximum number of incomplete votes, none for an earlier slot.
     BufferFull { max_entries: usize },
 }
 
@@ -128,6 +135,12 @@ impl fmt::Display for ReassemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Wire(e) => write!(f, "wire error: {e}"),
+            Self::UnknownPeer { slot } => {
+                write!(
+                    f,
+                    "QUIC peer is not in the rank map for the epoch of slot {slot}"
+                )
+            }
             Self::ConflictingChunk { chunk_index } => {
                 write!(
                     f,
@@ -137,7 +150,7 @@ impl fmt::Display for ReassemblyError {
             Self::BufferFull { max_entries } => {
                 write!(
                     f,
-                    "reassembly buffer at capacity ({max_entries} in-flight votes)"
+                    "voter already has {max_entries} incomplete votes for this slot or later"
                 )
             }
         }
@@ -151,6 +164,8 @@ impl std::error::Error for ReassemblyError {}
 pub enum VerifyError {
     /// Epoch record for E or E + 1 is not yet available to the verifier.
     MissingEpochRecord { epoch: u64 },
+    /// The proof's slot does not belong to the epoch it was submitted for.
+    SlotOutsideEpoch { slot: u64, epoch: u64 },
     /// Epoch record has zero total admitted stake (vacuous quorum guard).
     ZeroTotalStake { epoch: u64 },
     /// Epoch E stake threshold was not met (5 * stake(E, S) < 3 * total(E)).
@@ -178,6 +193,9 @@ impl fmt::Display for VerifyError {
         match self {
             Self::MissingEpochRecord { epoch } => {
                 write!(f, "missing authenticated epoch record for epoch {epoch}")
+            }
+            Self::SlotOutsideEpoch { slot, epoch } => {
+                write!(f, "slot {slot} is not in epoch {epoch}")
             }
             Self::ZeroTotalStake { epoch } => {
                 write!(f, "epoch {epoch} has zero total admitted stake")

@@ -1,6 +1,11 @@
 //! Cross-implementation interoperability tests against the 7 SIMD-0772 JSON fixtures
 //! from `qavvi/qavvi-agent-kit` (commit `f90872956d7c8968acb36af8ce23d6f4069e48a4`),
-//! targeting SIMD-0772 commit `2d40958ce17c733d52a230d374ba1961734c3844`.
+//! made for the earlier SIMD-0772 draft `2d40958ce17c733d52a230d374ba1961734c3844`.
+//!
+//! That draft put the 32-byte vote account in each datagram, at bytes 44 to 76. The merged
+//! version leaves it out. These tests remove those bytes, check that they named the expected
+//! account and use it as the QUIC peer's vote account. The keys, signatures and expected
+//! results are unchanged, because both versions sign the same message.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -9,8 +14,8 @@ use std::path::PathBuf;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::Deserialize;
-use simd_0772_verifier::crypto::{MlDsa44PublicKey, SigningMode};
-use simd_0772_verifier::reassembly::VoteReassembler;
+use simd_0772_verifier::crypto::MlDsa44PublicKey;
+use simd_0772_verifier::reassembly::{PeerMap, VoteReassembler};
 use simd_0772_verifier::verifier::{AdmittedValidator, CrossEpochFinalityTracker, EpochRecord};
 use simd_0772_verifier::wire::PqfVote;
 
@@ -111,7 +116,7 @@ fn run_case(
     let activation_epoch = epochs[0];
 
     let mut reassembler = VoteReassembler::new(inputs.shred_version, 64);
-    let mut tracker = CrossEpochFinalityTracker::new(activation_epoch, SigningMode::Spec2d40958);
+    let mut tracker = CrossEpochFinalityTracker::new(activation_epoch);
     let mut epoch_records: HashMap<u64, EpochRecord> = HashMap::new();
 
     for (ep_str, rows) in &case.records {
@@ -124,9 +129,19 @@ fn run_case(
                 public_key: public_keys[pk_alias].clone(),
             })
             .collect();
-        let rec = EpochRecord::new(ep, admitted);
+        let rec = EpochRecord::new(ep, ep * 100..(ep + 1) * 100, admitted);
         epoch_records.insert(ep, rec.clone());
         tracker.insert_epoch_record(rec);
+    }
+
+    // The fixtures have 100 slots per epoch and no identities, so each vote account's address
+    // stands in for its validator identity.
+    let mut peers = PeerMap::default();
+    for ep in &epochs {
+        let accounts = case.records[&ep.to_string()]
+            .iter()
+            .map(|(alias, _, _)| (vote_accounts[alias], vote_accounts[alias]));
+        peers.insert_epoch(ep * 100..(ep + 1) * 100, accounts);
     }
 
     let mut votes_by_epoch: HashMap<u64, Vec<PqfVote>> = HashMap::new();
@@ -141,17 +156,29 @@ fn run_case(
         let expected_slot: u64 = vf.slot.parse().unwrap();
         let expected_block_id = decode_b58_32(&vf.block_id);
 
-        assert_eq!(vf.datagrams.len(), 3, "each vote must have 3 QUIC datagrams");
+        assert_eq!(
+            vf.datagrams.len(),
+            3,
+            "each vote must have 3 QUIC datagrams"
+        );
 
         let mut reassembled: Option<PqfVote> = None;
         for (d_idx, b64) in vf.datagrams.iter().enumerate() {
             datagram_count += 1;
-            let raw = BASE64.decode(b64).expect("valid datagram base64");
+            let mut raw = BASE64.decode(b64).expect("valid datagram base64");
             let expected_len = if d_idx < 2 { 1156 } else { 336 };
-            assert_eq!(raw.len(), expected_len, "chunk {} wire length mismatch", d_idx);
+            assert_eq!(
+                raw.len(),
+                expected_len,
+                "chunk {} draft length mismatch",
+                d_idx
+            );
+
+            let account: [u8; 32] = raw.drain(44..76).collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!(account, vote_accounts["B"], "every fixture vote is from B");
 
             let res = reassembler
-                .ingest_datagram(&raw)
+                .ingest_datagram(&peers, &account, &raw)
                 .expect("valid SIMD-0772 datagram");
             if d_idx < 2 {
                 assert!(
@@ -186,13 +213,9 @@ fn run_case(
             if let (Some(ve), Some(ve1)) = (rec_e.get(&v.vote_account), rec_e1.get(&v.vote_account))
             {
                 sig_verify_count += 1;
-                let ok = ve.public_key.verify_pqf_vote(
-                    v.slot,
-                    &v.block_id,
-                    &v.vote_account,
-                    &v.signature,
-                    SigningMode::Spec2d40958,
-                );
+                let ok = ve
+                    .public_key
+                    .verify_pqf_vote(v.slot, &v.block_id, &v.signature);
                 if ok {
                     seen.insert(v.vote_account);
                     cur_signed += u128::from(ve.stake);
@@ -218,31 +241,36 @@ fn run_case(
         let actual_next = [next_signed, rec_e1.total_stake()];
 
         assert_eq!(
-            actual_current, step.current,
+            actual_current,
+            step.current,
             "current tally mismatch on case {} step {}",
             case.name,
             step_idx + 1
         );
         assert_eq!(
-            actual_next, step.next,
+            actual_next,
+            step.next,
             "next tally mismatch on case {} step {}",
             case.name,
             step_idx + 1
         );
         assert_eq!(
-            direct, step.direct,
+            direct,
+            step.direct,
             "direct proof mismatch on case {} step {}",
             case.name,
             step_idx + 1
         );
         assert_eq!(
-            last_slot, step.last_slot,
+            last_slot,
+            step.last_slot,
             "lastSlot mismatch on case {} step {}",
             case.name,
             step_idx + 1
         );
         assert_eq!(
-            gap, step.gap,
+            gap,
+            step.gap,
             "gap mismatch on case {} step {}",
             case.name,
             step_idx + 1
